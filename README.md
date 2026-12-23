@@ -1,5 +1,7 @@
 # MP Analytics
 
+[![CI/CD](https://github.com/Lisangr/mp-analytics/actions/workflows/ci-cd.yml/badge.svg)](https://github.com/Lisangr/mp-analytics/actions/workflows/ci-cd.yml)
+
 Аналитика продаж и прибыли на маркетплейсах (Ozon / Wildberries): нормализованный
 учёт товаров, партий, продаж и расходов с FIFO-себестоимостью и финансовой
 отчётностью для руководителя.
@@ -18,6 +20,125 @@
 - **Инфра:** `docker compose` (Caddy + backend + db + migrate + seed),
   `Dockerfile.web`, `Makefile`, `infra/scripts/backup-pg.sh`,
   `.github/workflows/ci-cd.yml`, Ansible для подготовки VPS.
+
+## Архитектура
+
+```mermaid
+flowchart LR
+    subgraph Sources["Внешние источники"]
+        Ozon["Ozon Seller API"]
+        WB["Wildberries API"]
+        Manual["Ручной ввод / 1С / Excel"]
+    end
+
+    subgraph Integration["Слой интеграций (адаптеры)"]
+        OzonAd["OzonAdapter<br/>(cursor + retry + rate-limit)"]
+        WBAd["WBAdapter<br/>(cursor + retry + rate-limit)"]
+        Raw[("raw_marketplace_events<br/>JSONB + payload_hash")]
+    end
+
+    subgraph Core["Ядро (FastAPI modular monolith)"]
+        Cat["Catalog / SKU Mapping"]
+        Inv["Inventory & FIFO Engine"]
+        Fin["Financial Ledger & Expenses"]
+        Rep["Analytics / Reporting API"]
+    end
+
+    subgraph DB["PostgreSQL 16"]
+        CoreDB[("products, marketplace_listings,<br/>stock_batches, sales,<br/>fifo_allocations, expenses")]
+        Views[("Read-only SQL Views<br/>/ MatViews")]
+    end
+
+    subgraph UI["Клиент"]
+        SPA["Web Dashboard<br/>(React + TS + Tailwind)"]
+    end
+
+    subgraph Future["Будущие модули (без переделки ядра)"]
+        Auto["Алерты и автоматизация<br/>(Transactional Outbox)"]
+        Plan["Планирование закупок"]
+        AI["ИИ-ассистенты и агенты<br/>(Read-only API / MCP / Views)"]
+    end
+
+    Ozon --> OzonAd --> Raw
+    WB --> WBAd --> Raw
+    Manual --> Core
+    Raw -->|"идемпотентный upsert + детект ретро-правок"| Cat & Inv & Fin
+    Cat & Inv & Fin --> CoreDB
+    CoreDB --> Views
+    CoreDB --> Rep --> SPA
+    CoreDB -.->|"доменные события"| Auto & Plan
+    Views -.->|"read-only доступ"| AI
+```
+
+### Модель данных
+
+```mermaid
+erDiagram
+    PRODUCTS ||--o{ MARKETPLACE_LISTINGS : "has SKU on"
+    PRODUCTS ||--o{ STOCK_BATCHES : "purchased in"
+    PRODUCTS ||--o{ SALES : "sold / returned as"
+    PRODUCTS ||--o{ EXPENSES : "incurs"
+    STOCK_BATCHES ||--o{ FIFO_ALLOCATIONS : "consumed by"
+    SALES ||--o{ FIFO_ALLOCATIONS : "costed via"
+    SALES ||--o{ EXPENSES : "associated with"
+
+    PRODUCTS {
+        bigint id PK
+        varchar internal_sku UK
+        varchar name
+        timestamptz created_at
+    }
+    MARKETPLACE_LISTINGS {
+        bigint id PK
+        bigint product_id FK
+        varchar marketplace "ozon | wb"
+        varchar external_sku "offer_id / nmId / barcode"
+        varchar external_id "product_id / chrtId"
+    }
+    RAW_MARKETPLACE_EVENTS {
+        bigint id PK
+        varchar marketplace
+        varchar external_event_id UK
+        char payload_hash "SHA-256"
+        jsonb payload
+        timestamptz fetched_at
+    }
+    STOCK_BATCHES {
+        bigint id PK
+        bigint product_id FK
+        date received_at
+        int quantity
+        bigint unit_cost_kop "BIGINT копейки"
+        varchar source_doc
+    }
+    SALES {
+        bigint id PK
+        bigint product_id FK
+        varchar marketplace "ozon | wb"
+        varchar op_type "sale | return"
+        date sold_at
+        int quantity
+        bigint unit_price_kop "BIGINT копейки"
+        varchar external_op_id UK "NULL для ручных"
+    }
+    FIFO_ALLOCATIONS {
+        bigint id PK
+        bigint sale_id FK
+        bigint batch_id FK
+        int quantity
+        bigint unit_cost_kop "snapshot цены партии"
+    }
+    EXPENSES {
+        bigint id PK
+        bigint sale_id FK "NULL для общих расходов"
+        bigint product_id FK
+        varchar marketplace
+        varchar category "commission | logistics | ads | storage | other"
+        date incurred_at
+        bigint amount_kop "BIGINT копейки"
+        varchar external_id UK "NULL для ручных"
+    }
+```
 
 ## Быстрый старт (Docker Compose)
 
