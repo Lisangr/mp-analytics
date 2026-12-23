@@ -129,12 +129,16 @@ jobs:
         env:
           # Rate limit выключен для тестового backend — E2E не должен ловить 429
           RATE_LIMIT_ENABLED: "false"
+          # Нестандартные порты: на раннере 80/443/8000 могут быть заняты
+          WEB_PORT: "8081"
+          WEB_TLS_PORT: "8443"
+          API_PORT: "8001"
         run: docker compose up -d --build
 
       - name: Wait for backend health
         run: |
           for i in $(seq 1 60); do
-            if curl -fsS http://localhost:8000/api/health >/dev/null; then
+            if curl -fsS http://localhost:8001/api/health >/dev/null; then
               echo "backend is up"
               exit 0
             fi
@@ -146,6 +150,8 @@ jobs:
 
       - name: Run Playwright analytics E2E
         working-directory: frontend
+        env:
+          E2E_BASE_URL: http://localhost:8081
         run: npx playwright test analytics.spec.ts
 
       - name: Dump service logs on failure
