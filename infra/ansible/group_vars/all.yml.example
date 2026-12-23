@@ -1,0 +1,27 @@
+# Все переменные группы portal. Скопируйте в group_vars/all.yml.
+# Секреты храните только в all.yml, зашифрованном Ansible Vault:
+#   ansible-vault encrypt group_vars/all.yml
+#   ansible-vault edit group_vars/all.yml
+
+# --- SSH / пользователь ---
+portal_user: deploy
+ssh_port: 22
+
+# --- Домен и приложение ---
+site_address: example.com
+app_dir: /opt/mp-analytics
+git_repo: https://github.com/Lisangr/mp-analytics.git
+
+# --- Порты и rate-limit (опционально, есть дефолты) ---
+# Для деплоя рядом с другим сайтом на одном VPS:
+#   web_port: 127.0.0.1:8081
+#   api_port: 127.0.0.1:8001
+# web_port: 80
+# web_tls_port: 443
+# api_port: 8000
+# rate_limit_enabled: "true"
+
+# --- GHCR (образы приватные — нужен docker login на VPS) ---
+# Задайте в all.yml, зашифрованном vault:
+#   vault_ghcr_username: your-github-username
+#   vault_ghcr_token: ghp_xxxxxxxxxxxx   # PAT с правом read:packages

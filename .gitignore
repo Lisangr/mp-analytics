@@ -1,0 +1,14 @@
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+node_modules/
+frontend/dist/
+.env
+.DS_Store
+.prev_tag
+backups/
+
+# Playwright
+frontend/test-results/
+frontend/playwright-report/

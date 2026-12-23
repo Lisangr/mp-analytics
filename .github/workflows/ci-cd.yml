@@ -1,0 +1,382 @@
+name: CI/CD
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  frontend:
+    name: Frontend (TypeScript + Build)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - run: npm ci
+      - run: npx tsc --noEmit
+      - run: npm run lint
+      - run: npm test
+      - run: npm run build
+
+  backend:
+    name: Backend (Lint + Tests)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: backend
+    env:
+      DATABASE_URL: postgresql+asyncpg://app:app@localhost:5432/mp_analytics
+      DATA_DIR: ${{ github.workspace }}/data
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: app
+          POSTGRES_PASSWORD: app
+          POSTGRES_DB: mp_analytics
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U app -d mp_analytics"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: backend/requirements-dev.txt
+
+      - run: pip install -r requirements-dev.txt
+
+      - name: Ruff lint
+        run: ruff check .
+
+      - name: Ruff format check
+        run: ruff format --check .
+
+      - name: Mypy (strict)
+        run: mypy app
+
+      - name: Apply migrations and seed demo data
+        run: alembic upgrade head && python -m app.seed
+
+      - name: Run tests
+        run: pytest -q
+
+  compose-validate:
+    name: Docker Compose Validate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker compose config -q
+      - run: docker compose -f docker-compose.prod.yml config -q
+        env:
+          # prod-compose требует POSTGRES_PASSWORD (?:-проверка); для валидации достаточно заглушки
+          POSTGRES_PASSWORD: ci-validation-only
+
+  ansible:
+    name: Ansible (lint + syntax)
+    runs-on: ubuntu-latest
+    env:
+      ANSIBLE_CONFIG: infra/ansible/ansible.cfg
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install ansible ansible-lint
+      - run: ansible-galaxy collection install community.general
+      - run: ansible-lint infra/ansible
+      - run: ansible-playbook --syntax-check -i infra/ansible/inventory.ini.example infra/ansible/playbook.yml
+
+  e2e:
+    name: E2E (Playwright)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install frontend deps and Playwright browser
+        working-directory: frontend
+        run: |
+          npm ci
+          npx playwright install --with-deps chromium
+
+      - name: Start full stack
+        env:
+          # Rate limit выключен для тестового backend — E2E не должен ловить 429
+          RATE_LIMIT_ENABLED: "false"
+        run: docker compose up -d --build
+
+      - name: Wait for backend health
+        run: |
+          for i in $(seq 1 60); do
+            if curl -fsS http://localhost:8000/api/health >/dev/null; then
+              echo "backend is up"
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "backend did not become healthy" >&2
+          docker compose logs --tail 100 backend
+          exit 1
+
+      - name: Run Playwright analytics E2E
+        working-directory: frontend
+        run: npx playwright test analytics.spec.ts
+
+      - name: Dump service logs on failure
+        if: failure()
+        run: docker compose logs --tail 100
+
+      - name: Tear down stack
+        if: always()
+        run: docker compose down -v
+
+  images:
+    name: Build & push images (GHCR)
+    needs: [frontend, backend, compose-validate]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Login to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Image tags (backend)
+        id: meta-backend
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/lisangr/mp-analytics-backend
+          tags: |
+            type=sha,prefix=sha-,format=short
+            type=raw,value=latest,enable={{is_default_branch}}
+
+      - name: Image tags (web)
+        id: meta-web
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/lisangr/mp-analytics-web
+          tags: |
+            type=sha,prefix=sha-,format=short
+            type=raw,value=latest,enable={{is_default_branch}}
+
+      - name: Set image tag for local scans
+        run: echo "IMAGE_TAG=sha-${GITHUB_SHA:0:7}" >> "$GITHUB_ENV"
+
+      - name: Build & push backend
+        uses: docker/build-push-action@v6
+        with:
+          context: ./backend
+          push: ${{ github.event_name == 'push' }}
+          # На PR образ не пушится — грузим локально для trivy;
+          # на main trivy сканирует уже запушенный образ из GHCR.
+          load: ${{ github.event_name == 'pull_request' }}
+          tags: ${{ steps.meta-backend.outputs.tags }}
+          labels: ${{ steps.meta-backend.outputs.labels }}
+          cache-from: type=gha,scope=backend
+          cache-to: type=gha,scope=backend,mode=max
+
+      - name: Build & push web
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile.web
+          push: ${{ github.event_name == 'push' }}
+          load: ${{ github.event_name == 'pull_request' }}
+          build-args: |
+            VITE_SENTRY_DSN=${{ vars.VITE_SENTRY_DSN }}
+          tags: ${{ steps.meta-web.outputs.tags }}
+          labels: ${{ steps.meta-web.outputs.labels }}
+          cache-from: type=gha,scope=web
+          cache-to: type=gha,scope=web,mode=max
+
+      - name: Trivy scan — backend image
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          image-ref: ghcr.io/lisangr/mp-analytics-backend:${{ env.IMAGE_TAG }}
+          format: table
+          output: trivy-backend.txt
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+          exit-code: "0"
+
+      - name: Trivy scan — web image
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          image-ref: ghcr.io/lisangr/mp-analytics-web:${{ env.IMAGE_TAG }}
+          format: table
+          output: trivy-web.txt
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+          exit-code: "0"
+
+      - name: Write vulnerability report to summary
+        if: always()
+        run: |
+          {
+            echo "### Trivy vulnerability report (CRITICAL/HIGH, fixed only)"
+            echo ""
+            echo "<details><summary>backend</summary>"
+            echo '```'
+            cat trivy-backend.txt 2>/dev/null || echo "no report"
+            echo '```'
+            echo "</details>"
+            echo ""
+            echo "<details><summary>web</summary>"
+            echo '```'
+            cat trivy-web.txt 2>/dev/null || echo "no report"
+            echo '```'
+            echo "</details>"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  deploy:
+    name: Deploy to VPS
+    needs: [images]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.DEPLOY_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    environment:
+      name: production
+      url: ${{ vars.SITE_URL }}
+
+    steps:
+      - name: Setup SSH
+        env:
+          SSH_PRIVATE_KEY: ${{ secrets.VPS_SSH_KEY || vars.VPS_SSH_KEY }}
+          SSH_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS || vars.VPS_KNOWN_HOSTS }}
+        run: |
+          : "${SSH_PRIVATE_KEY:?VPS_SSH_KEY is empty!}"
+          : "${SSH_KNOWN_HOSTS:?VPS_KNOWN_HOSTS is empty!}"
+          install -d -m 700 ~/.ssh
+          printf '%s\n' "$SSH_PRIVATE_KEY" > ~/.ssh/id_ed25519
+          chmod 600 ~/.ssh/id_ed25519
+          printf '%s\n' "$SSH_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          chmod 644 ~/.ssh/known_hosts
+
+      - name: Deploy via SSH
+        id: deploy
+        env:
+          VPS_HOST: ${{ secrets.VPS_HOST || vars.VPS_HOST }}
+          VPS_USER: ${{ secrets.VPS_USER || vars.VPS_USER }}
+          VPS_PORT: ${{ secrets.VPS_PORT || vars.VPS_PORT }}
+          APP_DIR: ${{ vars.APP_DIR || secrets.APP_DIR || '/opt/mp-analytics' }}
+        run: |
+          : "${VPS_HOST:?VPS_HOST is empty!}"
+          : "${VPS_USER:?VPS_USER is empty!}"
+          : "${VPS_PORT:?VPS_PORT is empty!}"
+          ssh -p "$VPS_PORT" -o BatchMode=yes -o ConnectTimeout=10 "${VPS_USER}@${VPS_HOST}" bash -s <<EOF
+            set -euo pipefail
+            cd "${APP_DIR}"
+            git fetch origin main
+            git reset --hard origin/main
+            touch .env
+            PREV_TAG=\$(grep '^IMAGE_TAG=' .env | cut -d= -f2- || true)
+            if [ -n "\${PREV_TAG}" ]; then echo "\${PREV_TAG}" > .prev_tag; fi
+            grep -v '^IMAGE_TAG=' .env > .env.new || true
+            echo "IMAGE_TAG=sha-${GITHUB_SHA:0:7}" >> .env.new
+            mv .env.new .env
+            docker compose -f docker-compose.prod.yml pull
+            docker compose -f docker-compose.prod.yml up -d --remove-orphans
+          EOF
+
+      - name: Post-deploy HTTPS smoke check
+        id: smoke
+        env:
+          SITE_URL: ${{ vars.SITE_URL }}
+        run: |
+          : "${SITE_URL:?Set the SITE_URL repository variable}"
+          for i in $(seq 1 12); do
+            if curl -fsS "${SITE_URL}/" | grep -qi "html"; then
+              echo "Frontend is up!"
+              break
+            fi
+            echo "Waiting for service ($i/12)..."
+            sleep 5
+          done
+          curl -fsSI "${SITE_URL}/"
+          curl -fsS "${SITE_URL}/api/health" | grep -q '"ok"\|"status"'
+
+      - name: Rollback to previous image tag
+        if: steps.smoke.outcome == 'failure'
+        env:
+          VPS_HOST: ${{ secrets.VPS_HOST || vars.VPS_HOST }}
+          VPS_USER: ${{ secrets.VPS_USER || vars.VPS_USER }}
+          VPS_PORT: ${{ secrets.VPS_PORT || vars.VPS_PORT }}
+          APP_DIR: ${{ vars.APP_DIR || secrets.APP_DIR || '/opt/mp-analytics' }}
+        run: |
+          ssh -p "$VPS_PORT" -o BatchMode=yes -o ConnectTimeout=10 "${VPS_USER}@${VPS_HOST}" bash -s <<EOF
+            set -euo pipefail
+            cd "${APP_DIR}"
+            PREV_TAG=\$(cat .prev_tag)
+            echo "Rolling back to IMAGE_TAG=\${PREV_TAG}"
+            touch .env
+            grep -v '^IMAGE_TAG=' .env > .env.new || true
+            echo "IMAGE_TAG=\${PREV_TAG}" >> .env.new
+            mv .env.new .env
+            docker compose -f docker-compose.prod.yml pull || true
+            docker compose -f docker-compose.prod.yml up -d
+          EOF
+
+      - name: Write deployment summary
+        if: success()
+        env:
+          SITE_URL: ${{ vars.SITE_URL }}
+        run: |
+          {
+            echo "### Deployed successfully :rocket:"
+            echo "- **Commit:** \`${GITHUB_SHA::7}\`"
+            echo "- **Image tag:** \`sha-${GITHUB_SHA:0:7}\`"
+            echo "- **URL:** ${SITE_URL}"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Cleanup SSH key
+        if: always()
+        run: rm -f ~/.ssh/id_ed25519
+
+      - name: Notify Telegram on failure
+        if: failure()
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          SITE_URL: ${{ vars.SITE_URL }}
+        run: |
+          if [ -z "${TELEGRAM_BOT_TOKEN:-}" ] || [ -z "${TELEGRAM_CHAT_ID:-}" ]; then
+            echo "Telegram secrets not configured — skipping notification"
+            exit 0
+          fi
+          TEXT="Deploy FAILED: ${GITHUB_REPOSITORY}@${GITHUB_SHA:0:7} (${GITHUB_REF_NAME}) — ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          curl -fsS "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
+            -d "chat_id=${TELEGRAM_CHAT_ID}" \
+            --data-urlencode "text=${TEXT}"

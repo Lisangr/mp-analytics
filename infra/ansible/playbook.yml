@@ -1,0 +1,18 @@
+---
+- name: Prepare VPS for MP Analytics
+  hosts: portal
+  gather_facts: true
+  vars:
+    portal_user: deploy
+    ssh_port: 22
+    app_dir: /opt/mp-analytics
+    git_repo: https://github.com/Lisangr/mp-analytics.git
+    site_address: example.com
+    # Пароль PostgreSQL для prod-стека: передавать через переменную окружения
+    # POSTGRES_PASSWORD при запуске playbook (не хранить в репозитории).
+    postgres_password: "{{ lookup('env', 'POSTGRES_PASSWORD') }}"
+    docker_arch: "{{ 'amd64' if ansible_facts['architecture'] == 'x86_64' else 'arm64' }}"
+  roles:
+    - security
+    - docker
+    - app

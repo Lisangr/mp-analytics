@@ -1,0 +1,121 @@
+name: mp-analytics
+
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+services:
+  db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    logging: *default-logging
+    environment:
+      POSTGRES_USER: app
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: mp_analytics
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U app -d mp_analytics"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    mem_limit: 512m
+    cpus: 1.0
+
+  migrate:
+    image: ghcr.io/lisangr/mp-analytics-backend:${IMAGE_TAG:-latest}
+    logging: *default-logging
+    environment:
+      DATABASE_URL: postgresql+asyncpg://app:${POSTGRES_PASSWORD}@db:5432/mp_analytics
+      DATA_DIR: /app/data
+    volumes:
+      - ./data:/app/data:ro
+    command: alembic upgrade head
+    depends_on:
+      db:
+        condition: service_healthy
+    restart: "no"
+    mem_limit: 512m
+    cpus: 1.0
+
+  seed:
+    image: ghcr.io/lisangr/mp-analytics-backend:${IMAGE_TAG:-latest}
+    logging: *default-logging
+    environment:
+      DATABASE_URL: postgresql+asyncpg://app:${POSTGRES_PASSWORD}@db:5432/mp_analytics
+      DATA_DIR: /app/data
+    volumes:
+      - ./data:/app/data:ro
+    command: python -m app.seed
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    restart: "no"
+    mem_limit: 512m
+    cpus: 1.0
+
+  backend:
+    image: ghcr.io/lisangr/mp-analytics-backend:${IMAGE_TAG:-latest}
+    restart: unless-stopped
+    logging: *default-logging
+    environment:
+      DATABASE_URL: postgresql+asyncpg://app:${POSTGRES_PASSWORD}@db:5432/mp_analytics
+      DATA_DIR: /app/data
+      SENTRY_DSN: ${SENTRY_DSN:-}
+      RATE_LIMIT_ENABLED: ${RATE_LIMIT_ENABLED:-true}
+    volumes:
+      - ./data:/app/data:ro
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "python -c \"import urllib.request;urllib.request.urlopen('http://localhost:8000/api/health')\"",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 10s
+    depends_on:
+      db:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+      seed:
+        condition: service_completed_successfully
+    mem_limit: 512m
+    cpus: 1.0
+
+  web:
+    image: ghcr.io/lisangr/mp-analytics-web:${IMAGE_TAG:-latest}
+    restart: unless-stopped
+    logging: *default-logging
+    environment:
+      SITE_ADDRESS: ${SITE_ADDRESS:-:80}
+    # Порты на хост не публикуются: к контейнеру обращается внешний
+    # reverse-proxy (nginx/Caddy на хосте) через внешнюю сеть proxy.
+    networks:
+      default: {}
+      proxy:
+        aliases:
+          - mp-analytics-web
+    volumes:
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      backend:
+        condition: service_healthy
+    mem_limit: 256m
+    cpus: 0.5
+
+volumes:
+  pg_data:
+  caddy_data:
+  caddy_config:
+  
+networks:
+  proxy:
+    external: true
+    name: ${PROXY_NETWORK:-proxy}

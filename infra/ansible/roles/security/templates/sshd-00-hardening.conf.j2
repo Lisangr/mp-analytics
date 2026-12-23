@@ -1,0 +1,7 @@
+# Управляется Ansible (роль security). Include в sshd_config идёт первым,
+# поэтому значения из этого файла имеют приоритет над основным конфигом.
+Port {{ ssh_port }}
+PasswordAuthentication no
+PermitRootLogin no
+KbdInteractiveAuthentication no
+MaxAuthTries 4

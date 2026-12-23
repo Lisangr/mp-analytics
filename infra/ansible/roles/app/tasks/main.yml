@@ -1,0 +1,67 @@
+---
+- name: Create application directory
+  ansible.builtin.file:
+    path: "{{ app_dir }}"
+    state: directory
+    owner: "{{ portal_user }}"
+    group: "{{ portal_user }}"
+    mode: "0755"
+
+- name: Configure application .env
+  ansible.builtin.template:
+    src: env.j2
+    dest: "{{ app_dir }}/.env"
+    owner: "{{ portal_user }}"
+    group: "{{ portal_user }}"
+    mode: "0600"
+
+- name: Install git for repository checkout
+  ansible.builtin.apt:
+    name: git
+    state: present
+
+- name: Clone application repository
+  ansible.builtin.git:
+    repo: "{{ git_repo }}"
+    dest: "{{ app_dir }}"
+    version: main
+  become: true
+  become_user: "{{ portal_user }}"
+
+- name: Ensure backup script is executable
+  ansible.builtin.file:
+    path: "{{ app_dir }}/infra/scripts/backup-pg.sh"
+    mode: "0755"
+
+- name: Install backup systemd service
+  ansible.builtin.template:
+    src: mp-analytics-backup.service.j2
+    dest: /etc/systemd/system/mp-analytics-backup.service
+    owner: root
+    group: root
+    mode: "0644"
+
+- name: Install backup systemd timer
+  ansible.builtin.template:
+    src: mp-analytics-backup.timer.j2
+    dest: /etc/systemd/system/mp-analytics-backup.timer
+    owner: root
+    group: root
+    mode: "0644"
+
+- name: Enable and start backup timer
+  ansible.builtin.systemd:
+    name: mp-analytics-backup.timer
+    enabled: true
+    state: started
+    daemon_reload: true
+
+- name: Log in to GHCR (if token provided)
+  ansible.builtin.command: >-
+    sh -c 'echo "{{ vault_ghcr_token }}" | docker login ghcr.io
+    -u "{{ vault_ghcr_username }}" --password-stdin'
+  become: true
+  become_user: "{{ portal_user }}"
+  when: vault_ghcr_token is defined and vault_ghcr_username is defined
+  changed_when: false
+  no_log: true

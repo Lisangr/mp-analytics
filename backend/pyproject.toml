@@ -1,0 +1,24 @@
+[project]
+name = "mp-analytics-backend"
+version = "0.1.0"
+description = "MP Analytics API (FastAPI + PostgreSQL)"
+requires-python = ">=3.11"
+
+[tool.ruff]
+line-length = 120
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+ignore = ["B008", "E501"]  # B008: Depends() — идиоматичный FastAPI; E501: длинные строки допустимы
+
+[tool.mypy]
+strict = true
+python_version = "3.12"
+
+[[tool.mypy.overrides]]
+module = ["prometheus_fastapi_instrumentator", "prometheus_client.*", "slowapi.*", "sentry_sdk.*"]
+ignore_missing_imports = true
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]

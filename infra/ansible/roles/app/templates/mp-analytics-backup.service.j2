@@ -1,0 +1,12 @@
+[Unit]
+Description=Backup MP Analytics Postgres database
+After=docker.service
+Requires=docker.service
+
+[Service]
+Type=oneshot
+User={{ portal_user }}
+Group={{ portal_user }}
+SupplementaryGroups=docker
+WorkingDirectory={{ app_dir }}
+ExecStart={{ app_dir }}/infra/scripts/backup-pg.sh
